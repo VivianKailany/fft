@@ -1,0 +1,13 @@
+{
+  "_comentario": "Parametros ILUSTRATIVOS (nao calibrados experimentalmente). Usados na secao de comparacao modelo x medido do relatorio. tc/t_tw/t_cp em segundos por operacao ou por elemento; ts_*/tw_* em segundos (latencia e tempo por palavra complexa de 16 B); t_sat limita threads efetivas na componente de copia. NAO interpretar o erro relativo obtido com este arquivo como validacao do modelo.",
+  "tc": 2.9234995062534626e-09,
+  "t_tw": 1.0477131605148315e-08,
+  "t_cp": 3.0657172203063964e-09,
+  "ts_in": 8.092838e-07,
+  "tw_in": 6.355e-09,
+  "ts_net": 8.092838e-07,
+  "tw_net": 6.355e-09,
+  "cores_per_node": 8,
+  "t_sat": 8,
+  "label": "params_ilustrativo"
+}

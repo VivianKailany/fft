@@ -1,0 +1,8 @@
+bin/
+*.o
+*.aux
+*.log
+*.out
+*.toc
+docs/params.json
+results/slurm-*.out

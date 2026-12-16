@@ -1,0 +1,538 @@
+ 
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,graphicx,float,array,caption,url}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue]{hyperref}
+\sloppy
+
+\renewcommand{\figurename}{Figura}
+\renewcommand{\tablename}{Tabela}
+\renewcommand{\contentsname}{Sumário}
+\renewcommand{\refname}{Referências}
+\renewcommand{\abstractname}{Resumo}
+
+\newcommand{\tc}{t_c}
+\newcommand{\tcp}{t_{\mathrm{cp}}}
+\newcommand{\ttw}{t_{\mathrm{tw}}}
+
+\title{Desempenho e modelagem analítica de uma FFT paralela com MPI e OpenMP\\[3pt]
+\large Estudo de caso sobre o algoritmo de transposição 2D (Capítulo 13)}
+\author{Vivian Kailany Marques de Queiroz}
+\date{Dezembro de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Este trabalho apresenta uma implementação paralela da transformada discreta de Fourier de $n=2^{26}$ pontos complexos, baseada no algoritmo de transposição 2D do Capítulo 13 de Grama et al.\ (2003). A implementação combina dois níveis de paralelismo: MPI, responsável pela distribuição dos dados e pela transposição global por meio de \texttt{MPI\_Alltoall}, e OpenMP, utilizado para paralelizar as FFTs locais, a multiplicação pelos fatores de twiddle e operações de movimentação de dados. A corretude é verificada por comparação com a DFT direta em índices amostrados. Na execução mais recente, as 120 configurações do conjunto de testes passaram. Nos experimentos de escalabilidade forte, realizados em um notebook com oito núcleos físicos, a configuração com oito processos MPI e uma thread por processo obteve o menor tempo total, de aproximadamente 1,73\,s. O speedup calculado sobre as fases selecionadas de computação foi de 5,42, com eficiência de 0,68. A escalabilidade fraca apresentou comportamentos distintos para MPI puro e OpenMP puro, com resultados mais favoráveis para a primeira abordagem. Também foi avaliado um modelo analítico de desempenho. Na comparação executada com parâmetros ilustrativos, o erro relativo absoluto médio entre o tempo previsto e o tempo medido foi de 58,9\%. Esse resultado constitui uma avaliação inicial, e não uma validação com parâmetros calibrados experimentalmente. As medições foram realizadas em um único nó; portanto, conclusões sobre comunicação entre nós são limitadas à análise teórica.
+\end{abstract}
+
+\noindent\textbf{Palavras-chave:} FFT; MPI; OpenMP; transposição 2D; escalabilidade; modelagem analítica.
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Introdução}
+
+A transformada discreta de Fourier (DFT) converte $n$ amostras regularmente espaçadas de um sinal nas componentes de frequência que o compõem. Ela aparece em análise de séries temporais e de formas de onda, na solução de equações diferenciais parciais lineares, em convolução, em processamento digital de sinais e em filtragem de imagens. Calculada diretamente pela definição, a DFT exige $\Theta(n^2)$ operações complexas. O algoritmo proposto por Cooley e Tukey (1965), conhecido como transformada rápida de Fourier (FFT), reduz esse custo para $\Theta(n\log n)$ e tornou a DFT praticável para tamanhos grandes.
+
+Como a FFT é utilizada em computação científica e de engenharia com volumes crescentes de dados, sua paralelização recebeu grande atenção. No Capítulo 13 de Grama et al.\ (2003), duas formulações paralelas do algoritmo radix-2 são discutidas. A primeira, o \emph{binary-exchange}, realiza trocas de dados entre processos cujos rótulos diferem em um bit. A segunda, o algoritmo de transposição, organiza os dados em uma matriz bidimensional, executa FFTs sobre as colunas, transpõe a matriz entre os processos e executa novas FFTs sobre as colunas da matriz transposta.
+
+Este trabalho implementa o algoritmo de transposição 2D com dois níveis de paralelismo, MPI e OpenMP, e avalia seu desempenho em um computador com oito núcleos físicos. Os objetivos são:
+\begin{enumerate}
+\item descrever a implementação e justificar a escolha de cada nível de paralelismo;
+\item verificar a corretude numérica das configurações testadas;
+\item medir a escalabilidade forte e fraca e o efeito da divisão entre processos e threads;
+\item apresentar um modelo analítico de tempo e confrontar suas previsões com resultados experimentais.
+\end{enumerate}
+
+As limitações do estudo são discutidas na Seção~\ref{sec:ameacas}. Em especial, não foram realizadas medições entre nós de um cluster. Por isso, as conclusões sobre comunicação entre computadores são analíticas, e não experimentais.
+
+%=====================================================================
+\section{Fundamentação}
+
+\subsection{A DFT}
+
+Para uma sequência $X=\langle X[0],\dots,X[n-1]\rangle$, a DFT é a sequência $Y=\langle Y[0],\dots,Y[n-1]\rangle$ definida por
+\begin{equation}
+Y[i]=\sum_{k=0}^{n-1}X[k]\,\omega^{ki},
+\qquad 0\le i<n,
+\label{eq:dft}
+\end{equation}
+em que $\omega=e^{2\pi\sqrt{-1}/n}$ é a raiz primitiva $n$-ésima da unidade. Os valores $\omega^m$ usados no cálculo são chamados fatores de \emph{twiddle}. O cálculo direto de todos os elementos custa $\Theta(n^2)$.
+
+\subsection{A FFT radix-2}
+
+Quando $n$ é potência de dois, o somatório de~\eqref{eq:dft} pode ser dividido em termos de índice par e ímpar. Esse processo se repete recursivamente até que cada subproblema tenha um único elemento. O resultado é uma sequência de $\lg n$ estágios. Em cada estágio, $n/2$ operações de borboleta combinam dois valores e multiplicam um deles por um fator de twiddle. O custo total é $\Theta(n\lg n)$.
+
+A versão iterativa usada neste trabalho executa uma permutação dos dados por reversão de bits do índice e depois os $\lg n$ estágios. A implementação serial está em \texttt{src/fft.c} e é testada contra a DFT direta.
+
+\subsection{O método four-step e o algoritmo de transposição}
+
+Escrevendo $n=N_1N_2$, o índice de entrada $j$ pode ser representado como $j=j_1N_2+j_2$ e o índice de saída $k$ como $k=k_1+N_1k_2$. Substituindo essas representações na DFT, obtém-se
+\begin{equation}
+Y[k_1+N_1k_2]=
+\sum_{j_2=0}^{N_2-1}\omega_{N_2}^{\,j_2k_2}
+\left[
+\omega_n^{\,j_2k_1}
+\sum_{j_1=0}^{N_1-1}
+X[j_1N_2+j_2]\,\omega_{N_1}^{\,j_1k_1}
+\right].
+\label{eq:fourstep}
+\end{equation}
+
+O cálculo se organiza em quatro etapas: um conjunto de $N_2$ FFTs de tamanho $N_1$, a multiplicação pelos fatores de twiddle, a transposição da matriz de dados e um conjunto de $N_1$ FFTs de tamanho $N_2$. A multiplicação pelo twiddle é indispensável para o resultado correto.
+
+No algoritmo de transposição, cada processo guarda um conjunto de colunas. As FFTs locais são executadas sem comunicação entre processos. A dependência entre dados de processos diferentes aparece na transposição, que determina parte importante do custo de comunicação.
+
+\subsection{Conceitos de paralelismo usados}
+
+\paragraph{MPI.}
+O \emph{Message Passing Interface} é um padrão para programação com processos que não compartilham memória. Cada processo tem seu próprio espaço de endereçamento e troca dados por mensagens. A operação coletiva \texttt{MPI\_Alltoall} permite que cada processo envie um bloco de dados a todos os processos do comunicador.
+
+\paragraph{OpenMP.}
+OpenMP é um modelo de programação com threads que compartilham a memória de um processo. Diretivas como \texttt{\#pragma omp parallel for} distribuem as iterações de um laço entre as threads. Neste trabalho, as iterações incluem FFTs independentes e operações sobre blocos de dados.
+
+\paragraph{Banda de memória.}
+Operações como cópia e transposição movimentam grandes quantidades de dados e podem ser limitadas pela largura de banda da memória. Quando várias threads acessam a memória simultaneamente, elas disputam esse recurso. Esse comportamento pode limitar o ganho obtido pelo aumento do número de threads.
+
+\subsection{O modelo do livro}
+
+Grama et al.\ (2003) apresentam um modelo para o tempo de execução do algoritmo de transposição em uma arquitetura paralela:
+\begin{equation}
+T_P^{\mathrm{livro}}=
+\tc\frac{n}{p}\lg n+
+t_s(p-1)+
+t_w\frac{n}{p},
+\label{eq:livro}
+\end{equation}
+em que $\tc$ representa o custo associado à computação, $t_s$ é a latência de uma mensagem e $t_w$ é o tempo de transferência por palavra. A partir desse modelo, o livro discute a eficiência e a função de isoeficiência. A Seção~\ref{sec:modelo} apresenta a formulação considerada na implementação deste trabalho.
+
+%=====================================================================
+\section{Implementação}
+
+O código possui quatro arquivos principais. O arquivo \texttt{src/fft.c} contém a FFT serial de referência. O arquivo \texttt{src/fft\_hybrid.c} contém o programa paralelo. O arquivo \texttt{src/test\_serial.c} testa a FFT serial e \texttt{src/pingpong.c} mede a latência e a banda de comunicação entre processos no mesmo nó.
+
+\subsection{Distribuição dos dados}
+
+Com $p$ processos MPI e $n=N_1N_2$, os dados são distribuídos entre os processos em blocos. Cada processo executa suas operações locais sobre a parcela recebida. Os valores de entrada são gerados por uma função determinística do índice global, permitindo repetir os experimentos com a mesma entrada sem depender de arquivos externos.
+
+A implementação exige que os tamanhos utilizados sejam compatíveis com a decomposição escolhida e que cada processo receba uma parcela válida dos dados.
+
+\subsection{Sequência de fases}
+
+Cada execução percorre as seguintes fases:
+\begin{enumerate}
+\item \textbf{fft1}: execução das FFTs locais de tamanho $N_1$, distribuídas entre as threads OpenMP;
+\item \textbf{twiddle}: multiplicação dos elementos pelos fatores de twiddle;
+\item \textbf{pack1}: cópia dos blocos que serão enviados para um buffer contíguo;
+\item \textbf{alltoall1}: comunicação global por \texttt{MPI\_Alltoall};
+\item \textbf{unpack1}: reorganização dos blocos recebidos na ordem transposta;
+\item \textbf{fft2}: execução das FFTs locais da segunda etapa;
+\item \textbf{pack2}, \textbf{alltoall2} e \textbf{unpack2}: segunda transposição, que restaura a ordem natural da saída.
+\end{enumerate}
+
+A opção \texttt{-N} desativa a segunda transposição e produz a saída em ordem transposta.
+
+\subsection{O nível distribuído (MPI)}
+
+O programa é iniciado com \texttt{MPI\_Init\_thread} e o nível \texttt{MPI\_THREAD\_FUNNELED}. Esse nível garante que somente a thread principal chama funções MPI. As threads OpenMP realizam as operações locais, sem chamar diretamente funções de comunicação MPI.
+
+A troca de dados é feita por \texttt{MPI\_Alltoall}, utilizando um tipo derivado formado por dois valores \texttt{double} para representar um número complexo. Ao final de cada repetição, o tempo considerado é o máximo entre os processos, pois a execução distribuída depende do processo que termina por último.
+
+\subsection{O nível de memória compartilhada (OpenMP)}
+
+Dentro de cada processo, o trabalho é dividido entre as threads. As FFTs locais independentes são distribuídas com diretivas OpenMP. As operações de twiddle e de movimentação de dados também utilizam paralelismo em memória compartilhada.
+
+A transposição local é realizada por blocos, com dimensão de $32\times32$ elementos. Essa organização busca melhorar a localidade de acesso à memória durante a reorganização dos dados. Na versão avaliada mais recentemente, a ordem dos laços internos de \texttt{copy\_T} foi alterada para favorecer escritas contíguas no destino. A alteração foi submetida novamente aos testes de corretude antes da execução dos benchmarks.
+
+\subsection{Verificação}
+
+O programa verifica o resultado por comparação com a soma direta da DFT em índices amostrados. Para cada índice selecionado, os termos são distribuídos entre os processos e a soma final é obtida com \texttt{MPI\_Allreduce}. O valor de referência é comparado com o resultado produzido pela implementação paralela.
+
+O script \texttt{scripts/test.sh} executa testes da FFT serial e da implementação híbrida. Na execução mais recente, a FFT serial apresentou erros relativos máximos de $1{,}945\times10^{-15}$ para $n=1024$ e $3{,}442\times10^{-15}$ para $n=2048$. Além disso, as 120 configurações da implementação híbrida passaram na verificação.
+
+Esses resultados demonstram a consistência numérica das configurações testadas. Não significam, entretanto, que todas as entradas possíveis tenham sido verificadas.
+
+%=====================================================================
+\section{Modelo analítico}
+\label{sec:modelo}
+
+\subsection{Notação}
+
+A Tabela~\ref{tab:notacao} resume os símbolos utilizados.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Símbolo & Significado\\
+\midrule
+$n=2^L$ & número de pontos complexos\\
+$p$ & número de processos MPI\\
+$t$ & número de threads por processo\\
+$P=pt$ & número total de processos e threads\\
+$q$ & número de transposições\\
+$\tc$ & parâmetro de custo das FFTs locais\\
+$\ttw$ & parâmetro de custo da multiplicação por twiddle\\
+$\tcp$ & parâmetro de custo das passadas de cópia\\
+$t_{s,\mathrm{in}}$ & latência intranó\\
+$t_{w,\mathrm{in}}$ & tempo por palavra complexa intranó\\
+$t_{s,\mathrm{net}}$ & latência entre nós\\
+$t_{w,\mathrm{net}}$ & tempo por palavra complexa entre nós\\
+$t_{\mathrm{sat}}$ & limite de threads considerado no modelo de cópia\\
+\bottomrule
+\end{tabular}
+\caption{Notação do modelo analítico.}
+\label{tab:notacao}
+\end{table}
+
+\subsection{Componentes do tempo}
+
+O modelo implementado em \texttt{scripts/model.py} considera componentes de computação, twiddle, movimentação de dados e comunicação. O número efetivo de threads utilizado na componente de cópia é definido por
+\begin{equation}
+t_{\mathrm{ef}}=\min(t,t_{\mathrm{sat}}).
+\end{equation}
+
+As componentes locais utilizadas pelo código são:
+\begin{align}
+T_{\mathrm{fft}} &=
+\tc\frac{n}{pt}\lg n,
+\label{eq:fft}\\
+T_{\mathrm{tw}} &=
+\ttw\frac{n}{pt},
+\label{eq:tw}\\
+T_{\mathrm{cp}} &=
+2q\tcp\frac{n}{p\,t_{\mathrm{ef}}}.
+\label{eq:cp}
+\end{align}
+
+O fator $2q$ representa as duas passadas de movimentação de dados, empacotamento e desempacotamento, para cada transposição considerada.
+
+Para a comunicação, o modelo distingue processos no mesmo nó e processos em nós diferentes. Definindo
+\begin{equation}
+r=\min\left(p,\frac{C}{t}\right),
+\end{equation}
+em que $C$ é o número de núcleos por nó, o modelo implementado considera:
+\begin{equation}
+T_{\mathrm{comm}} =
+q\left[
+(r-1)\left(t_{s,\mathrm{in}}+
+t_{w,\mathrm{in}}\frac{n}{p^2}\right)
++
+(p-r)\left(t_{s,\mathrm{net}}+
+r\,t_{w,\mathrm{net}}\frac{n}{p^2}\right)
+\right].
+\label{eq:comm}
+\end{equation}
+
+Essa formulação distingue os custos intranó e internó. Entretanto, os parâmetros de rede entre nós não foram medidos neste trabalho. Assim, a parcela internó não deve ser interpretada como uma caracterização experimental de uma rede de cluster.
+
+O tempo total previsto pelo modelo é:
+\begin{equation}
+T_P =
+T_{\mathrm{fft}}+
+T_{\mathrm{tw}}+
+T_{\mathrm{cp}}+
+T_{\mathrm{comm}}.
+\label{eq:tp}
+\end{equation}
+
+A implementação do modelo utiliza essas componentes para gerar as previsões e os gráficos de desempenho.
+
+\subsection{Speedup e eficiência}
+
+O speedup é definido como
+\begin{equation}
+S(P)=\frac{T_1}{T_P},
+\end{equation}
+em que $T_1$ é o tempo de referência e $T_P$ é o tempo para a configuração paralela. A eficiência é
+\begin{equation}
+E(P)=\frac{S(P)}{P}.
+\end{equation}
+
+É importante distinguir o speedup calculado sobre as fases selecionadas de computação do speedup calculado sobre o tempo total. Neste trabalho, os valores apresentados como speedup de computação utilizam a coluna \texttt{compute} do benchmark, e não o tempo total \texttt{t\_avg}.
+
+\subsection{Isoeficiência e comparação com binary-exchange}
+
+A isoeficiência expressa como o tamanho do problema deve crescer para manter uma eficiência paralela constante. O algoritmo de transposição 2D possui restrições associadas à distribuição dos dados e aos custos de comunicação. A análise de isoeficiência apresentada pelo script é uma projeção analítica baseada nos parâmetros fornecidos.
+
+O script também compara o comportamento previsto para a transposição 2D e para o binary-exchange. Essa comparação é exclusivamente analítica: o binary-exchange não foi implementado nem medido experimentalmente neste trabalho.
+
+%=====================================================================
+\section{Metodologia experimental}
+
+\subsection{Ambiente}
+
+As medições foram realizadas em um notebook com Windows 11 e WSL2, executando Ubuntu 26.04. O processador possui oito núcleos físicos e 16 threads de hardware, em um único socket. A memória disponível ao ambiente WSL deve ser considerada na interpretação dos resultados. O compilador, a biblioteca MPI e as opções de compilação são definidos pelo ambiente e pelo Makefile do projeto.
+
+\subsection{Protocolo de medição}
+
+Os experimentos foram executados pelos scripts do repositório, com os seguintes parâmetros:
+\begin{itemize}
+\item \texttt{MAXCORES=8};
+\item \texttt{LOGN\_STRONG=26};
+\item \texttt{LOGN\_WEAK=22};
+\item \texttt{REPS=5}.
+\end{itemize}
+
+Cada configuração é executada conforme o protocolo definido nos scripts de benchmark. Os resultados são armazenados nos arquivos \texttt{results/strong.csv}, \texttt{results/weak.csv} e \texttt{results/hybrid.csv}. O tempo total médio é registrado na coluna \texttt{t\_avg}. O tempo de computação utilizado no cálculo do speedup é registrado na coluna \texttt{compute}.
+
+\subsection{Parâmetros do modelo}
+
+A avaliação do modelo apresentada nesta versão utiliza o arquivo \texttt{docs/params\_ilustrativo.json}. Esse arquivo contém valores ilustrativos para os parâmetros do modelo, incluindo os custos de computação, twiddle, cópia e comunicação.
+
+Consequentemente, o resultado dessa execução não deve ser descrito como uma validação com parâmetros calibrados experimentalmente. Embora o projeto possua um microbenchmark \texttt{pingpong} e medições de fases, os valores do arquivo ilustrativo não podem ser considerados automaticamente equivalentes a parâmetros calibrados a partir dos resultados mais recentes.
+
+Os parâmetros de comunicação entre nós também não foram medidos. Os valores utilizados no arquivo ilustrativo não representam uma caracterização de uma rede externa, pois os experimentos deste trabalho foram executados em um único nó.
+
+%=====================================================================
+\section{Resultados}
+\label{sec:resultados}
+
+\subsection{Correção}
+
+Na execução mais recente do script de testes, a FFT serial apresentou erros relativos máximos de $1{,}945\times10^{-15}$ para $n=1024$ e $3{,}442\times10^{-15}$ para $n=2048$. A implementação híbrida passou nas 120 configurações verificadas.
+
+Esses resultados indicam que a alteração recente na rotina de transposição local manteve a corretude numérica nas configurações avaliadas.
+
+\subsection{Escalabilidade forte}
+
+A escalabilidade forte mantém o tamanho total do problema fixo e varia a quantidade de recursos de processamento. Neste experimento, foi utilizado $n=2^{26}=67\,108\,864$ pontos complexos.
+
+A Tabela~\ref{tab:strong} apresenta os resultados mais recentes do arquivo \texttt{results/strong.csv}.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}cccrrrrr@{}}
+\toprule
+$p$ & $t$ & $P$ & $t_{\mathrm{avg}}$ (s) & \texttt{compute} (s) & Speedup & Eficiência & GFLOPS\\
+\midrule
+1 & 1 & 1 & 36,156 & 6,248 & 1,00 & 1,00 & 0,241\\
+1 & 2 & 2 & 16,906 & 3,378 & 1,85 & 0,92 & 0,516\\
+1 & 4 & 4 & 17,620 & 3,283 & 1,90 & 0,48 & 0,495\\
+1 & 8 & 8 & 17,227 & 3,381 & 1,85 & 0,23 & 0,506\\
+2 & 1 & 2 & 4,378 & 3,318 & 1,88 & 0,94 & 1,993\\
+2 & 2 & 4 & 2,869 & 1,933 & 3,23 & 0,81 & 3,041\\
+2 & 4 & 8 & 2,743 & 1,865 & 3,35 & 0,42 & 3,181\\
+4 & 1 & 4 & 2,649 & 1,854 & 3,37 & 0,84 & 3,294\\
+4 & 2 & 8 & 1,869 & 1,184 & 5,28 & 0,66 & 4,668\\
+8 & 1 & 8 & 1,726 & 1,153 & 5,42 & 0,68 & 5,056\\
+\bottomrule
+\end{tabular}
+\caption{Resultados mais recentes da escalabilidade forte para $n=2^{26}$. O speedup e a eficiência são calculados sobre a coluna \texttt{compute}, e não sobre o tempo total.}
+\label{tab:strong}
+\end{table}
+
+A configuração com oito processos MPI e uma thread por processo apresentou o menor tempo total, de aproximadamente 1,73\,s. Seu speedup sobre a fase de computação foi de aproximadamente 5,42, com eficiência de 0,68. A configuração com quatro processos e duas threads apresentou resultado próximo, com tempo total de aproximadamente 1,87\,s.
+
+Os resultados mostram que a distribuição do trabalho entre processos e threads influencia o desempenho. Com um único processo, o aumento de threads de duas para quatro ou oito não produziu ganho adicional significativo na coluna \texttt{compute}. Já as configurações com mais processos apresentaram tempos totais menores.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{../results/strong_scaling.png}
+\caption{Escalabilidade forte da FFT para diferentes configurações de processos MPI e threads OpenMP.}
+\label{fig:strong}
+\end{figure}
+
+\subsection{Escalabilidade fraca}
+
+Na escalabilidade fraca, o tamanho do problema cresce com a quantidade de recursos de processamento. O objetivo é observar o comportamento do tempo de execução quando a carga aumenta junto com o paralelismo.
+
+A Tabela~\ref{tab:weak} apresenta os resultados mais recentes.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}cccrrr@{}}
+\toprule
+$n$ & $p$ & $t$ & Núcleos & $t_{\mathrm{avg}}$ (s) & Indicador do script\\
+\midrule
+$2^{22}$ & 1 & 1 & 1 & 1,566 & 1,000\\
+$2^{23}$ & 2 & 1 & 2 & 0,426 & 3,847\\
+$2^{24}$ & 4 & 1 & 4 & 0,569 & 3,001\\
+$2^{25}$ & 8 & 1 & 8 & 0,812 & 2,193\\
+$2^{23}$ & 1 & 2 & 2 & 1,819 & 0,900\\
+$2^{24}$ & 1 & 4 & 4 & 4,035 & 0,423\\
+$2^{25}$ & 1 & 8 & 8 & 8,338 & 0,213\\
+\bottomrule
+\end{tabular}
+\caption{Resultados da escalabilidade fraca. O último campo reproduz o indicador \texttt{weak\_eff} calculado pelo script.}
+\label{tab:weak}
+\end{table}
+
+Os resultados de MPI puro e OpenMP puro apresentam comportamentos distintos. Nas configurações com MPI e uma thread por processo, os tempos medidos foram menores que o tempo da configuração de referência em todas as configurações apresentadas. Nas configurações com um único processo e mais threads, os tempos aumentaram conforme o tamanho do problema cresceu.
+
+O indicador \texttt{weak\_eff} é reproduzido conforme a implementação do script. Como seus valores ultrapassam 1 nas configurações MPI, ele não deve ser interpretado diretamente como uma eficiência convencional limitada ao intervalo entre zero e um. A interpretação desse indicador depende da fórmula específica implementada no script de análise.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{../results/weak_scaling.png}
+\caption{Escalabilidade fraca da FFT para diferentes configurações de paralelismo.}
+\label{fig:weak}
+\end{figure}
+
+\subsection{Divisões híbridas}
+
+Com oito núcleos disponíveis, a configuração híbrida permite comparar diferentes divisões entre processos MPI e threads OpenMP. A Tabela~\ref{tab:hybrid} apresenta os tempos obtidos no benchmark mais recente.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}ccrr@{}}
+\toprule
+$p\times t$ & Núcleos & $t_{\mathrm{avg}}$ (s) & GFLOPS\\
+\midrule
+$1\times8$ & 8 & 18,138 & 0,481\\
+$2\times4$ & 8 & 2,673 & 3,264\\
+$4\times2$ & 8 & 2,171 & 4,018\\
+$8\times1$ & 8 & 1,759 & 4,959\\
+\bottomrule
+\end{tabular}
+\caption{Resultados do benchmark híbrido com oito núcleos.}
+\label{tab:hybrid}
+\end{table}
+
+A configuração com oito processos e uma thread por processo apresentou o menor tempo entre as divisões avaliadas. A configuração com um processo e oito threads apresentou o maior tempo. Esse resultado reforça a importância de avaliar a distribuição entre processos e threads, em vez de considerar apenas o número total de núcleos utilizados.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{../results/hybrid_breakdown.png}
+\caption{Decomposição do desempenho do benchmark híbrido nas configurações avaliadas.}
+\label{fig:hybrid}
+\end{figure}
+
+\subsection{Comparação do modelo analítico com as medições}
+\label{sec:validacao}
+
+O script \texttt{scripts/model.py} permite comparar os tempos previstos pelo modelo com os tempos registrados no arquivo de escalabilidade forte. Para isso, a execução utiliza a opção \texttt{--compare results/strong.csv}.
+
+O erro relativo absoluto médio é calculado por:
+\begin{equation}
+E_{\text{médio}}=
+\frac{100}{N}
+\sum_{i=1}^{N}
+\left|
+\frac{T_{\mathrm{medido},i}-T_{\mathrm{modelo},i}}
+{T_{\mathrm{medido},i}}
+\right|.
+\label{eq:mape}
+\end{equation}
+
+Na execução mais recente, o modelo foi executado com o arquivo \texttt{docs/params\_ilustrativo.json}. O comando utilizado foi:
+
+\begin{verbatim}
+python3 scripts/model.py 
+  --params docs/params_ilustrativo.json 
+  --logn 26 
+  --compare results/strong.csv 
+  --out results/model
+\end{verbatim}
+
+O script apresentou o seguinte resultado:
+\begin{center}
+\textbf{Erro relativo médio modelo x medido: 58,9\%.}
+\end{center}
+
+Esse valor representa a média dos erros relativos absolutos entre os tempos previstos pelo modelo e os tempos totais medidos nas configurações comparadas. O cálculo utiliza a coluna \texttt{t\_avg} do arquivo CSV como referência experimental.
+
+É importante destacar que o valor de 58,9\% foi obtido com parâmetros ilustrativos. Portanto, ele não representa a precisão de um modelo calibrado experimentalmente. O resultado indica que, com os parâmetros utilizados nessa execução, as previsões ainda apresentam diferenças relevantes em relação aos tempos observados.
+
+A Figura~\ref{fig:model} apresenta a comparação visual entre os tempos previstos e medidos.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.90\linewidth]{../results/model/model_vs_measured.png}
+\caption{Comparação entre os tempos previstos pelo modelo analítico e os tempos medidos experimentalmente, utilizando parâmetros ilustrativos.}
+\label{fig:model}
+\end{figure}
+
+A diferença observada pode estar associada tanto aos parâmetros ilustrativos quanto às simplificações do modelo. Para avaliar a capacidade preditiva da formulação, será necessário calibrar seus parâmetros a partir de medições experimentais consistentes e repetir a comparação com os mesmos dados de benchmark.
+
+%=====================================================================
+\section{Discussão}
+
+Os resultados mostram que a implementação do algoritmo de transposição 2D com MPI e OpenMP executa corretamente nas configurações testadas. Nos experimentos de escalabilidade forte, a distribuição do trabalho em mais processos MPI apresentou tempos totais menores que as configurações com um único processo e várias threads.
+
+Na escalabilidade fraca, os resultados de MPI puro foram mais favoráveis que os de OpenMP puro no ambiente avaliado. Esse comportamento pode estar relacionado às diferenças de distribuição dos dados, movimentação de memória e custos de execução associados a cada estratégia. Entretanto, a identificação da causa exige experimentos adicionais e não deve ser atribuída exclusivamente à largura de banda de memória sem medições específicas.
+
+A comparação do modelo analítico com os resultados experimentais apresentou erro relativo médio de 58,9\% na execução com parâmetros ilustrativos. Esse resultado evidencia que os parâmetros utilizados ainda não representam adequadamente o comportamento medido. A calibração experimental dos parâmetros e a revisão das hipóteses do modelo são etapas necessárias antes de apresentar uma validação quantitativa definitiva.
+
+%=====================================================================
+\section{Ameaças à validade e limitações}
+\label{sec:ameacas}
+
+\begin{itemize}
+\item \textbf{Um único nó.} As medições foram realizadas em um notebook. Não foram avaliadas comunicações entre computadores de um cluster.
+\item \textbf{Parâmetros ilustrativos.} O erro de 58,9\% foi obtido com um arquivo de parâmetros ilustrativos e não deve ser apresentado como resultado de um modelo calibrado.
+\item \textbf{Parâmetros de rede não medidos.} A latência e a largura de banda entre nós não foram caracterizadas experimentalmente.
+\item \textbf{Ambiente virtualizado.} O WSL2 acrescenta uma camada de virtualização que pode influenciar o desempenho de memória e comunicação.
+\item \textbf{Variabilidade.} Os benchmarks utilizam repetições, mas não foram calculados intervalos de confiança para todas as configurações.
+\item \textbf{Comparação com binary-exchange.} A comparação é analítica; não foi implementada nem medida uma versão paralela desse algoritmo.
+\item \textbf{Interpretação do desempenho.} O speedup apresentado utiliza a fase de computação indicada pela coluna \texttt{compute}, enquanto o tempo total é apresentado separadamente.
+\end{itemize}
+
+%=====================================================================
+\section{Conclusões e trabalhos futuros}
+
+Este trabalho apresentou uma implementação paralela da FFT baseada no algoritmo de transposição 2D, combinando MPI e OpenMP. Os testes de corretude passaram nas 120 configurações avaliadas. Para o problema de $2^{26}$ pontos, a configuração com oito processos MPI e uma thread por processo apresentou o menor tempo total no experimento de escalabilidade forte, aproximadamente 1,73\,s. O speedup calculado sobre a fase de computação foi de aproximadamente 5,42, com eficiência de 0,68.
+
+Os experimentos de escalabilidade fraca mostraram diferenças entre MPI puro e OpenMP puro. As configurações com MPI apresentaram tempos menores que a referência, enquanto as configurações com um único processo e várias threads apresentaram aumento do tempo à medida que o tamanho do problema cresceu.
+
+A avaliação inicial do modelo analítico, realizada com parâmetros ilustrativos, apresentou erro relativo médio de 58,9\% em relação aos tempos totais medidos. Esse resultado não constitui uma validação definitiva do modelo. A calibração experimental dos parâmetros e a revisão das hipóteses de comunicação e movimentação de dados são necessárias para melhorar a capacidade de previsão.
+
+Como trabalhos futuros, propõe-se calibrar os parâmetros do modelo a partir de medições controladas; investigar o comportamento das operações de transposição local; medir a escalabilidade em cluster e caracterizar a comunicação entre nós; incluir no modelo efeitos de largura de banda compartilhada; avaliar a sobreposição de comunicação e computação com \texttt{MPI\_Ialltoall}; e implementar o binary-exchange para uma comparação experimental.
+
+%=====================================================================
+\section*{Reprodução}
+
+Os resultados podem ser reproduzidos na raiz do repositório com os comandos:
+
+\begin{verbatim}
+make
+bash scripts/test.sh
+
+export MAXCORES=8 LOGN_STRONG=26 LOGN_WEAK=22 REPS=5
+
+bash scripts/bench.sh strong
+bash scripts/bench.sh weak
+bash scripts/bench.sh hybrid
+
+python3 scripts/analyze.py
+
+python3 scripts/model.py 
+  --params docs/params_ilustrativo.json 
+  --logn 26 
+  --compare results/strong.csv 
+  --out results/model
+\end{verbatim}
+
+O comando \texttt{make clean} não deve ser usado antes da cópia dos resultados, pois a regra \texttt{clean} do Makefile pode remover arquivos CSV necessários à análise.
+
+%=====================================================================
+\begin{thebibliography}{9}
+
+\bibitem{grama}
+A.~Grama, A.~Gupta, G.~Karypis, V.~Kumar.
+\emph{Introduction to Parallel Computing}, 2\textsuperscript{a} ed.,
+Addison-Wesley, 2003. Capítulo 13.
+
+\bibitem{ct}
+J.~W.~Cooley, J.~W.~Tukey.
+An algorithm for the machine calculation of complex Fourier series.
+\emph{Mathematics of Computation}, v.~19, n.~90, p.~297--301, 1965.
+
+\bibitem{gk}
+A.~Gupta, V.~Kumar.
+The scalability of FFT on parallel computers.
+\emph{IEEE Transactions on Parallel and Distributed Systems},
+v.~4, n.~8, 1993.
+
+\end{thebibliography}
+
+\end{document}
