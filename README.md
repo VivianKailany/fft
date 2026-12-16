@@ -11,6 +11,11 @@ O relatório científico está em `docs/modelo_analitico.pdf` (fonte em
 `docs/modelo_analitico.tex`).
 
 ---
+## Vídeo de apresentação
+
+O vídeo apresenta a sequência de comandos utilizada para compilar o projeto, executar os testes de corretude e realizar os experimentos de desempenho da FFT paralela híbrida com MPI e OpenMP.
+
+[Assistir ao vídeo no YouTube](https://www.youtube.com/watch?v=fXr9IU4JulY)
 
 ## Requisitos
 
